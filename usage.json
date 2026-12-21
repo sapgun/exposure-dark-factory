@@ -1,0 +1,1 @@
+{"_placeholder":"Regenerate before submission: python -m harness usage <WORKSPACE> --out <result>/usage.json . It reads Claude Code and Codex session logs only; OpenCode seat usage is reported in FACTORY.md instead."}

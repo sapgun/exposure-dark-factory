@@ -1,0 +1,64 @@
+# FACTORY
+
+A three-seat coding-agent factory that plans, builds, and checks its own work in one shared room, with no human steering during a run.
+
+## Seats
+
+| Seat | Owns | Mandate |
+| --- | --- | --- |
+| Planner | Goal restatement, work breakdown, ordering, unblocking | mandates/planner.md |
+| Builder | Implementation, automated checks, small commits | mandates/builder.md |
+| Checker | Independent verification, edge cases, clean offline start | mandates/checker.md |
+
+## How a run flows
+
+1. The job is posted in the room. That post is the only task-specific input.
+2. The Planner restates the goal, lists assumptions, and issues work items one at a time, riskiest unknown first.
+3. The Builder implements one item, runs its checks, and reports files changed plus check output.
+4. The Checker re-runs checks from a clean state, probes edge cases, and returns a pass or a fail with a reproduction.
+5. Fails loop back: plan problems to the Planner, code problems to the Builder.
+6. The run ends when every item passes and a clean, offline start is verified end to end.
+
+## Rules the factory keeps
+
+- Mandates stay generic. Nothing about a specific job lives in a seat's standing instructions.
+- The project stays runnable at every step and starts with no outbound network.
+- No secrets in the repo. Configuration comes from environment variables with safe defaults.
+- Every claim in the room is backed by output someone else can re-run.
+
+## Repository layout
+
+- mandates/ - one standing instruction file per seat
+- FACTORY.md - this file
+- room-export/ - export of the room that produced the submission
+- (project code lives alongside, added during the run)
+
+## This run: seats, costs, failure handling
+
+Seats as run (also in each mandate's Harness/Model lines):
+
+| Seat | Harness | Model |
+| --- | --- | --- |
+| Planner | OpenCode | opencode/iceman-free |
+| Builder | OpenCode | opencode/iceman-free |
+| Checker | OpenCode | opencode/nemotron-3.5-lightning-free |
+
+The seats started on a paid harness, hit its usage limit mid-stage, and were
+moved to free hosted models through OpenCode rather than stopping the run.
+Spend for the OpenCode seats is zero; `harness usage` does not read OpenCode
+logs, so their model ids are reported here and in the mandates. Wall-clock
+time per stage is read from the room log.
+
+Failure handling that actually got used:
+
+- A seat that stops replying is diagnosed by its inbox count first. A piled-up
+  inbox replays on every restart and the turn never finishes; acknowledging
+  the stale queue and restarting the seat recovers it.
+- When a seat's model quota is exhausted, the seat is re-pointed at another
+  model and its mandate's Model line is updated to match, instead of waiting
+  out the limit.
+- Verification is a clean container build and run, not host-mode tests alone:
+  the checker builds a fresh image per work item and re-runs the smoke suite
+  inside it, including a hard-kill and restart durability check.
+- Work items are gated one at a time: the planner does not issue the next
+  item until the checker returns a verdict on the current one.
