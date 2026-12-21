@@ -30,7 +30,7 @@ A three-seat coding-agent factory that plans, builds, and checks its own work in
 
 - mandates/ - one standing instruction file per seat
 - FACTORY.md - this file
-- room-export/ - export of the room that produced the submission
+- room.json - the Band room that produced the submission, downloaded unchanged
 - (project code lives alongside, added during the run)
 
 ## This run: seats, costs, failure handling
