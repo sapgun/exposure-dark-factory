@@ -1,1 +1,15 @@
-{"_placeholder":"Regenerate before submission: python -m harness usage <WORKSPACE> --out <result>/usage.json . It reads Claude Code and Codex session logs only; OpenCode seat usage is reported in FACTORY.md instead."}
+{
+  "workspace": "D:\\dark-factory\\workspace",
+  "sessions": 7,
+  "models": {
+    "gpt-6-astra": {
+      "input": 265424,
+      "cache_write": 0,
+      "cache_read": 1607008,
+      "output": 21056,
+      "first": "2026-12-21T01:07:14.974Z",
+      "last": "2026-12-21T05:29:22.019Z",
+      "sessions": 7
+    }
+  }
+}
