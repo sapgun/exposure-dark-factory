@@ -62,3 +62,10 @@ Failure handling that actually got used:
   inside it, including a hard-kill and restart durability check.
 - Work items are gated one at a time: the planner does not issue the next
   item until the checker returns a verdict on the current one.
+
+Run progress: stage 1 finished with all work items accepted; stage 2
+finished the same way, including a browser dashboard. Stage 3 was in
+progress at packaging time and is included only if its final gate passed
+before the cutoff. The room log (`room.json`) carries the full timeline,
+including the quota stall, the harness switch to free OpenCode models, and
+one fail-then-fix loop in stage 1.

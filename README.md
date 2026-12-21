@@ -16,3 +16,11 @@ Track: exposure
   spec; earlier folders are not changed once a later spec is opened.
 
 Only completed stage folders are included.
+
+## Run status at packaging time
+
+- `stage-1/` complete: WI-1..WI-8 accepted, fresh Docker gate PASS.
+- `stage-2/` complete: S2-1..S2-6 accepted, final clean offline-container
+  gate PASS (21 checks / 1,954 assertions, hard-kill/restart durability).
+- Later stages are added only if their final checker gate passes before the
+  submission cutoff; an in-progress stage folder is never included.
