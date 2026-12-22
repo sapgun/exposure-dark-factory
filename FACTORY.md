@@ -76,3 +76,13 @@ stage-3 import upgrade) then passed in sequence, and the final gate
 (S4-6) passed at 30 checks / 3,140 assertions with a 77/77 probe. The
 room log (`room.json`) carries the full timeline, including the quota
 stalls, the harness switches, and the fail-then-fix loops.
+
+After stage 4, two performance improvements went through the same
+planner/builder/checker gate instead of being edited in directly:
+storage moved from full-state rewrites to an append-only diff journal
+with snapshot compaction past 1 MiB, and the single global lock became
+a writer-preferring RWLock with a heavy-read cap (K=1, chosen from a
+benchmark) and lockless health/dashboard reads. Both passed fresh
+no-cache Docker gates with independent probes (torn-tail and hard-kill
+recovery for the journal; concurrent-load and hard-kill checks for the
+locking change) before replacing the stage-4 copy in this repository.

@@ -27,4 +27,10 @@ Only completed stage folders are included.
 - `stage-4/` complete: S4-1..S4-6 accepted, final checker gate PASS
   (30 checks / 3,140 assertions, probe 77/77; amendments/withdrawals,
   temporal model with late scans, `known` + `as_of` snapshots,
-  acceptances/plans/failed upgrades, stage-3 import upgrade).
+  acceptances/plans/failed upgrades, stage-3 import upgrade). Two
+  post-stage improvements were then gated the same way and are included:
+  append-only diff journal with snapshot compaction (checker fresh
+  Docker PASS, independent durability probe), and a writer-preferring
+  RWLock with a heavy-read cap and lockless health/dashboard (checker
+  fresh Docker PASS; container smoke 31 checks / 3,374 assertions,
+  local smoke 37 checks / 3,944 assertions, stage-1 sample 8/8).
