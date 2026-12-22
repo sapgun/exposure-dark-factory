@@ -67,11 +67,12 @@ Failure handling that actually got used:
 - Work items are gated one at a time: the planner does not issue the next
   item until the checker returns a verdict on the current one.
 
-Run progress: stages 1, 2, and 3 finished with their final checker gates
-passing, including a browser dashboard in stage 2. Stage 4 was in progress
-at packaging time: its baseline gate passed, the amendments/withdrawals
-item failed its first gate, was fixed, and passed the re-gate (S4-2R), and
-the next item was under way. `stage-4/` is included only if its final gate
-passes before the cutoff. The room log (`room.json`) carries the full
-timeline, including the quota stalls, the harness switches, and the
-fail-then-fix loops.
+Run progress: all four stages finished with their final checker gates
+passing, including a browser dashboard in stage 2. Stage 4's
+amendments/withdrawals item failed its first gate, was fixed, and passed
+the re-gate (S4-2R); the remaining items (temporal model with late scans,
+`known` + `as_of` snapshots, acceptances/plans/failed upgrades, and the
+stage-3 import upgrade) then passed in sequence, and the final gate
+(S4-6) passed at 30 checks / 3,140 assertions with a 77/77 probe. The
+room log (`room.json`) carries the full timeline, including the quota
+stalls, the harness switches, and the fail-then-fix loops.

@@ -24,8 +24,7 @@ Only completed stage folders are included.
   gate PASS (21 checks / 1,954 assertions, hard-kill/restart durability).
 - `stage-3/` complete: final checker gate PASS (releases that require other
   packages, historical as-of queries).
-- Stage 4 is in progress at packaging time: its baseline gate and the
-  amendments/withdrawals item (S4-2R) passed fresh Docker gates, and the
-  next item is under way. `stage-4/` is added only if its final checker
-  gate passes before the submission cutoff; an in-progress stage folder is
-  never included.
+- `stage-4/` complete: S4-1..S4-6 accepted, final checker gate PASS
+  (30 checks / 3,140 assertions, probe 77/77; amendments/withdrawals,
+  temporal model with late scans, `known` + `as_of` snapshots,
+  acceptances/plans/failed upgrades, stage-3 import upgrade).
