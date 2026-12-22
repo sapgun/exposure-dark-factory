@@ -1,4 +1,4 @@
-﻿# Running the Stage-3 exposure service
+# Running the Stage-3 exposure service
 
 The service is Python 3.12 plus its standard library. The image installs
 nothing, needs no outbound network at run time, and needs no manual setup.
@@ -37,13 +37,13 @@ PowerShell:
 ```powershell
 $env:PORT="18080"
 $env:DATA_DIR="$env:TEMP\exposure-data"
-python Stage-3\server.py
+python stage-3\server.py
 ```
 
 POSIX:
 
 ```sh
-PORT=18080 DATA_DIR=/tmp/exposure-data python3 Stage-3/server.py
+PORT=18080 DATA_DIR=/tmp/exposure-data python3 stage-3/server.py
 ```
 
 `PORT` defaults to 8080 and `DATA_DIR` to `/app/data`.
@@ -53,13 +53,13 @@ PORT=18080 DATA_DIR=/tmp/exposure-data python3 Stage-3/server.py
 Local spawn (starts its own server with a temporary `DATA_DIR`):
 
 ```sh
-python Stage-3/tests/smoke.py
+python stage-3/tests/smoke.py
 ```
 
 Against an already-running service (restart checks skipped):
 
 ```sh
-python Stage-3/tests/smoke.py --base-url http://127.0.0.1:8080
+python stage-3/tests/smoke.py --base-url http://127.0.0.1:8080
 ```
 
 The smoke covers WI-1..WI-7 behavior including reset validation, routing/auth,

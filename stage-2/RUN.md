@@ -1,20 +1,20 @@
-﻿# Running the Stage-2 exposure service
+# Running the Stage-2 exposure service
 
 The service is Python 3.12 plus its standard library. The image installs
 nothing, needs no outbound network at run time, and needs no manual setup.
 
 ## Docker
 
-Build from this directory (`stage-1/`):
+Build from this directory (`stage-2/`):
 
 ```sh
-docker build -t exposure-stage1 .
+docker build -t exposure-stage2 .
 ```
 
 Run (binds `0.0.0.0:$PORT`, default 8080; ready within 60s):
 
 ```sh
-docker run -d --name exposure -e PORT=8080 -p 8080:8080 exposure-stage1
+docker run -d --name exposure -e PORT=8080 -p 8080:8080 exposure-stage2
 ```
 
 Health check:
