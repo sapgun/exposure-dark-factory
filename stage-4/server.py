@@ -54,6 +54,7 @@ import re
 import sys
 import tempfile
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -72,10 +73,34 @@ CRANE_DIGIT_RUN = re.compile(r"^[0-9]{1,9}$")
 
 DATA_DIR = os.environ.get("DATA_DIR") or "/app/data"
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
+JOURNAL_FILE = os.path.join(DATA_DIR, "state.journal.jsonl")
+JOURNAL_COMPACT_BYTES = 1024 * 1024  # 1 MiB
 
 LOCK = threading.RLock()
 STATE: dict = {}
 DIRTY = False
+FULL_SNAPSHOT_NEEDED = False
+PENDING_OPS: list = []
+TOUCHED_IDEM: list = []
+SNAPSHOT_GEN = 0
+JOURNAL_SEQ = 0
+JOURNAL_BYTES = 0
+
+SCALAR_INT_KEYS = ("highest_day", "as_of_floor", "known_floor", "scan_floor", "next_seq")
+APPEND_ONLY_LIST_KEYS = (
+    "day_transitions",
+    "releases",
+    "scans",
+    "changes",
+    "plans",
+    "yanks",
+    "freezes",
+    "acceptances",
+    "advisory_amendments",
+    "advisory_withdrawals",
+    "advisory_exploit_events",
+    "new_tokens",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -514,23 +539,7 @@ def empty_state() -> dict:
     }
 
 
-def persist(state: dict) -> None:
-    """Commit ``state`` durably: temp file, fsync, atomic replace, dir fsync."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    handle_fd, tmp_path = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=DATA_DIR)
-    try:
-        with os.fdopen(handle_fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, STATE_FILE)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+def _dir_fsync() -> None:
     try:
         dir_fd = os.open(DATA_DIR, os.O_RDONLY)
     except OSError:
@@ -541,6 +550,157 @@ def persist(state: dict) -> None:
         pass
     finally:
         os.close(dir_fd)
+
+
+def _atomic_write_bytes(target_path: str, payload: bytes, prefix: str = ".state-") -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    handle_fd, tmp_path = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=DATA_DIR)
+    try:
+        with os.fdopen(handle_fd, "wb") as handle:
+            if payload:
+                handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    _dir_fsync()
+
+
+def persist_snapshot(state: dict, gen: int) -> None:
+    """Commit full ``state`` snapshot durably and reset the journal."""
+    snapshot = dict(state)
+    snapshot["_journal_gen"] = gen
+    payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    _atomic_write_bytes(STATE_FILE, payload, prefix=".state-")
+    _atomic_write_bytes(JOURNAL_FILE, b"", prefix=".journal-")
+
+
+def persist(state: dict) -> None:
+    """Commit ``state`` durably via full snapshot + empty journal reset."""
+    global SNAPSHOT_GEN, JOURNAL_SEQ, JOURNAL_BYTES
+    SNAPSHOT_GEN = max(SNAPSHOT_GEN, 0) + 1
+    persist_snapshot(state, SNAPSHOT_GEN)
+    JOURNAL_SEQ = 0
+    JOURNAL_BYTES = 0
+
+
+def append_journal(ops: list) -> None:
+    """Append a CRC-protected diff record to ``JOURNAL_FILE`` and fsync; compact if > 1 MiB."""
+    global SNAPSHOT_GEN, JOURNAL_SEQ, JOURNAL_BYTES
+    if not ops:
+        return
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.exists(STATE_FILE):
+        SNAPSHOT_GEN = max(SNAPSHOT_GEN, 1)
+        persist_snapshot(empty_state(), SNAPSHOT_GEN)
+        JOURNAL_SEQ = 0
+        JOURNAL_BYTES = 0
+    JOURNAL_SEQ += 1
+    payload_bytes = json.dumps(
+        {"gen": SNAPSHOT_GEN, "seq": JOURNAL_SEQ, "ops": ops},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    crc_hex = f"{zlib.crc32(payload_bytes) & 0xFFFFFFFF:08x}".encode("ascii")
+    line = crc_hex + b" " + payload_bytes + b"\n"
+    need_dir_sync = not os.path.exists(JOURNAL_FILE)
+    with open(JOURNAL_FILE, "ab") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if need_dir_sync:
+        _dir_fsync()
+    JOURNAL_BYTES = os.path.getsize(JOURNAL_FILE)
+    if JOURNAL_BYTES > JOURNAL_COMPACT_BYTES:
+        persist(STATE)
+
+
+def _apply_ops(state: dict, ops: list) -> None:
+    """Apply a list of journal diff operations to ``state`` in-place."""
+    for op in ops:
+        kind = op[0]
+        if kind == "set_field":
+            state[op[1]] = op[2]
+        elif kind == "set_dict_key":
+            state.setdefault(op[1], {})[op[2]] = op[3]
+        elif kind == "set_idem":
+            state.setdefault("idempotency", {}).setdefault(op[1], {})[op[2]] = op[3]
+        elif kind == "add_token_history":
+            state["token_history"] = sorted(set(state.get("token_history", [])) | {op[1]})
+        elif kind == "append":
+            state.setdefault(op[1], []).extend(op[2])
+        elif kind == "patch_adv":
+            adv_id, fields = op[1], op[2]
+            for adv in state.get("advisories", []):
+                if adv.get("advisory_id") == adv_id:
+                    adv.update(fields)
+                    break
+        elif kind == "sync_exposures":
+            del_set = {(pair[0], pair[1]) for pair in op[1]}
+            exp_map = {
+                (e["deployment_id"], e["advisory_id"]): e
+                for e in state.get("exposures", [])
+                if (e["deployment_id"], e["advisory_id"]) not in del_set
+            }
+            for e in op[2]:
+                exp_map[(e["deployment_id"], e["advisory_id"])] = e
+            state["exposures"] = [exp_map[k] for k in sorted(exp_map)]
+        elif kind == "mark_exp_exploited":
+            adv_id = op[1]
+            for e in state.get("exposures", []):
+                if e.get("advisory_id") == adv_id and not e.get("exploited"):
+                    e["exploited"] = True
+        elif kind == "patch_exposures_overdue":
+            upd_map = {(u[0], u[1]): u[2] for u in op[1]}
+            for e in state.get("exposures", []):
+                key = (e["deployment_id"], e["advisory_id"])
+                if key in upd_map:
+                    e["overdue"] = upd_map[key]
+
+
+def _capture_pre_mutation_state() -> dict:
+    PENDING_OPS.clear()
+    TOUCHED_IDEM.clear()
+    return {
+        "scalars": {k: STATE.get(k) for k in SCALAR_INT_KEYS},
+        "tokens": dict(STATE.get("tokens", {})),
+        "append_lens": {k: len(STATE.get(k, [])) for k in APPEND_ONLY_LIST_KEYS},
+        "adv_len": len(STATE.get("advisories", [])),
+    }
+
+
+def _collect_diff_ops(pre: dict) -> list:
+    ops = []
+    for k, old_v in pre["scalars"].items():
+        new_v = STATE.get(k)
+        if new_v != old_v:
+            ops.append(["set_field", k, new_v])
+    new_tokens = STATE.get("tokens", {})
+    if new_tokens != pre["tokens"]:
+        ops.append(["set_field", "tokens", dict(new_tokens)])
+    for k, old_len in pre["append_lens"].items():
+        lst = STATE.get(k, [])
+        if len(lst) > old_len:
+            ops.append(["append", k, lst[old_len:]])
+    advs = STATE.get("advisories", [])
+    if len(advs) > pre["adv_len"]:
+        ops.append(["append", "advisories", advs[pre["adv_len"]:]])
+    if PENDING_OPS:
+        ops.extend(PENDING_OPS)
+    seen_idem = set()
+    for identity, key in TOUCHED_IDEM:
+        if (identity, key) in seen_idem:
+            continue
+        seen_idem.add((identity, key))
+        entry = STATE.get("idempotency", {}).get(identity, {}).get(key)
+        if entry is not None:
+            ops.append(["set_idem", identity, key, entry])
+    return ops
 
 
 def _ensure_event_seqs(state: dict) -> None:
@@ -699,29 +859,142 @@ def _normalize_state(state: dict) -> dict:
 
 
 def load_state() -> dict:
-    """The last committed state, or an empty state when nothing is persisted."""
+    """Load the latest durable snapshot and replay any valid committed journal records."""
+    global SNAPSHOT_GEN, JOURNAL_SEQ, JOURNAL_BYTES
+    SNAPSHOT_GEN = 0
+    JOURNAL_SEQ = 0
+    JOURNAL_BYTES = 0
+
+    snap_gen = 0
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "rb") as handle:
+                raw = handle.read()
+        except OSError as exc:
+            print(f"warning: cannot read {STATE_FILE}: {exc}", file=sys.stderr)
+            return empty_state()
+        try:
+            loaded = json.loads(raw)
+        except ValueError as exc:
+            print(f"warning: ignoring corrupt {STATE_FILE}: {exc}", file=sys.stderr)
+            return empty_state()
+        if not isinstance(loaded, dict):
+            print(f"warning: ignoring corrupt {STATE_FILE}: not a JSON object", file=sys.stderr)
+            return empty_state()
+        raw_gen = loaded.pop("_journal_gen", 0)
+        snap_gen = raw_gen if is_int(raw_gen) and raw_gen >= 0 else 0
+        has_transitions = "day_transitions" in loaded
+        state = empty_state()
+        state.update(loaded)
+        state = _normalize_state(state)
+        if not has_transitions:
+            _reconstruct_day_transitions(state)
+    else:
+        state = empty_state()
+
+    SNAPSHOT_GEN = snap_gen
+
+    if not os.path.exists(JOURNAL_FILE):
+        return state
+
+    valid_offset = 0
+    expected_seq = 1
+    saw_stale_gen = False
+    saw_current_gen = False
+    saw_corrupt_tail = False
+    max_gen_seen = snap_gen
+
     try:
-        with open(STATE_FILE, "rb") as handle:
-            raw = handle.read()
-    except FileNotFoundError:
-        return empty_state()
+        with open(JOURNAL_FILE, "rb") as handle:
+            while True:
+                raw_line = handle.readline()
+                if not raw_line:
+                    break
+                if not raw_line.endswith(b"\n"):
+                    print(f"warning: ignoring incomplete trailing record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                stripped = raw_line[:-1]
+                if stripped.endswith(b"\r"):
+                    stripped = stripped[:-1]
+                if not stripped:
+                    valid_offset = handle.tell()
+                    continue
+                parts = stripped.split(b" ", 1)
+                if len(parts) != 2 or len(parts[0]) != 8:
+                    print(f"warning: ignoring corrupt trailing record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                try:
+                    expected_crc = int(parts[0], 16)
+                except ValueError:
+                    print(f"warning: ignoring corrupt trailing record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                if (zlib.crc32(parts[1]) & 0xFFFFFFFF) != expected_crc:
+                    print(f"warning: ignoring CRC-mismatch trailing record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                try:
+                    rec = json.loads(parts[1])
+                except ValueError:
+                    print(f"warning: ignoring invalid JSON trailing record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                if (
+                    not isinstance(rec, dict)
+                    or not is_int(rec.get("gen"))
+                    or not is_int(rec.get("seq"))
+                    or not isinstance(rec.get("ops"), list)
+                ):
+                    print(f"warning: ignoring malformed trailing record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                rec_gen = rec["gen"]
+                rec_seq = rec["seq"]
+                max_gen_seen = max(max_gen_seen, rec_gen)
+                if rec_gen != snap_gen:
+                    if rec_gen < snap_gen:
+                        saw_stale_gen = True
+                        valid_offset = handle.tell()
+                        continue
+                    print(f"warning: ignoring out-of-epoch record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                if rec_seq != expected_seq:
+                    print(f"warning: ignoring out-of-sequence record in {JOURNAL_FILE}", file=sys.stderr)
+                    saw_corrupt_tail = True
+                    break
+                _apply_ops(state, rec["ops"])
+                saw_current_gen = True
+                expected_seq += 1
+                valid_offset = handle.tell()
     except OSError as exc:
-        print(f"warning: cannot read {STATE_FILE}: {exc}", file=sys.stderr)
-        return empty_state()
-    try:
-        loaded = json.loads(raw)
-    except ValueError as exc:
-        print(f"warning: ignoring corrupt {STATE_FILE}: {exc}", file=sys.stderr)
-        return empty_state()
-    if not isinstance(loaded, dict):
-        print(f"warning: ignoring corrupt {STATE_FILE}: not a JSON object", file=sys.stderr)
-        return empty_state()
-    has_transitions = "day_transitions" in loaded
-    state = empty_state()
-    state.update(loaded)
-    state = _normalize_state(state)
-    if not has_transitions:
-        _reconstruct_day_transitions(state)
+        print(f"warning: cannot read {JOURNAL_FILE}: {exc}", file=sys.stderr)
+        return state
+
+    SNAPSHOT_GEN = max(snap_gen, max_gen_seen)
+    JOURNAL_SEQ = expected_seq - 1
+    JOURNAL_BYTES = valid_offset
+
+    if saw_stale_gen and not saw_current_gen:
+        SNAPSHOT_GEN = snap_gen
+        _atomic_write_bytes(JOURNAL_FILE, b"", prefix=".journal-")
+        JOURNAL_SEQ = 0
+        JOURNAL_BYTES = 0
+    elif saw_corrupt_tail:
+        try:
+            with open(JOURNAL_FILE, "r+b") as handle:
+                handle.truncate(valid_offset)
+                handle.flush()
+                os.fsync(handle.fileno())
+            JOURNAL_BYTES = valid_offset
+        except OSError as exc:
+            print(f"warning: cannot truncate {JOURNAL_FILE}: {exc}", file=sys.stderr)
+
+    if JOURNAL_BYTES > JOURNAL_COMPACT_BYTES:
+        persist(state)
+
     return state
 
 
@@ -851,6 +1124,7 @@ def idem_store(identity: str, key: str, path: str, body_canonical: str) -> dict:
     identity_map = STATE["idempotency"].setdefault(identity, {})
     entry = {"path": path, "body": body_canonical, "status": None, "response": None}
     identity_map[key] = entry
+    TOUCHED_IDEM.append((identity, key))
     touch()  # Refusals and stub replies must be durable too.
     return entry
 
@@ -1577,7 +1851,7 @@ class Handler(BaseHTTPRequestHandler):
         return parse_qs(urlparse(self.path).query, keep_blank_values=True)
 
     def dispatch(self, method: str) -> None:
-        global DIRTY
+        global DIRTY, FULL_SNAPSHOT_NEEDED
         try:
             raw = self.read_body()
             segments = self.route_path()
@@ -1597,9 +1871,20 @@ class Handler(BaseHTTPRequestHandler):
             # Resolve auth and path ownership against the same state as the write.
             # Otherwise a token rotation/reset can race an already-authorized call.
             with LOCK:
-                status, payload = self.authorized_business(route, ids, raw)
-                if DIRTY:
-                    persist(STATE)
+                snap = _capture_pre_mutation_state()
+                try:
+                    status, payload = self.authorized_business(route, ids, raw)
+                    if DIRTY:
+                        if FULL_SNAPSHOT_NEEDED:
+                            persist(STATE)
+                            FULL_SNAPSHOT_NEEDED = False
+                        else:
+                            append_journal(_collect_diff_ops(snap))
+                        DIRTY = False
+                finally:
+                    PENDING_OPS.clear()
+                    TOUCHED_IDEM.clear()
+                    FULL_SNAPSHOT_NEEDED = False
                     DIRTY = False
                 # Export includes mutable collections: detach before releasing LOCK.
                 if isinstance(payload, str):
@@ -1685,9 +1970,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValidationError as exc:
             return self.validation_error(str(exc))
         state = state_from_fixture(fixture)
-        global STATE
+        global STATE, FULL_SNAPSHOT_NEEDED
         with LOCK:
             STATE = state
+            FULL_SNAPSHOT_NEEDED = True
             touch()
         return 204, None
 
@@ -2374,9 +2660,10 @@ class Handler(BaseHTTPRequestHandler):
             state = self._validate_import_state(body["state"])
         except ValidationError as exc:
             return self.validation_error(str(exc))
-        global STATE
+        global STATE, FULL_SNAPSHOT_NEEDED
         with LOCK:
             STATE = state
+            FULL_SNAPSHOT_NEEDED = True
             touch()
         return 204, None
 
@@ -2743,7 +3030,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _refresh_overdue(self) -> None:
         highest = STATE["highest_day"]
-        changed = False
+        updates = []
         for exposure in STATE["exposures"]:
             accepted_until = self._accepted_until_for(
                 exposure["deployment_id"], exposure["advisory_id"], highest
@@ -2751,8 +3038,9 @@ class Handler(BaseHTTPRequestHandler):
             overdue = (highest > exposure["fix_by"]) and (accepted_until is None)
             if exposure.get("overdue") != overdue:
                 exposure["overdue"] = overdue
-                changed = True
-        if changed:
+                updates.append([exposure["deployment_id"], exposure["advisory_id"], overdue])
+        if updates:
+            PENDING_OPS.append(["patch_exposures_overdue", updates])
             touch()
 
     def _replay_state(self, cutoff_day: int, max_seq: int | None = None) -> tuple[list, dict, dict]:
@@ -2945,7 +3233,14 @@ class Handler(BaseHTTPRequestHandler):
     def _sync_exposures(self, read_day: int | None = None) -> None:
         cutoff = STATE["highest_day"] if read_day is None else read_day
         exposures, _adv_states, _dep_pkgs = self._replay_state(cutoff)
+        old_list = STATE.get("exposures", [])
+        old_map = {(e["deployment_id"], e["advisory_id"]): e for e in old_list}
+        new_map = {(e["deployment_id"], e["advisory_id"]): e for e in exposures}
+        deleted = [[dep_id, adv_id] for (dep_id, adv_id) in old_map if (dep_id, adv_id) not in new_map]
+        upserted = [e for k, e in new_map.items() if old_map.get(k) != e]
         STATE["exposures"] = exposures
+        if deleted or upserted or exposures != old_list:
+            PENDING_OPS.append(["sync_exposures", deleted, upserted])
         touch()
 
     def _exposure_payload(self, exposure: dict, as_of: int | None = None, adv_states: dict | None = None, max_seq: int | None = None) -> dict:
@@ -3032,6 +3327,16 @@ class Handler(BaseHTTPRequestHandler):
             deployment["criticality"] = body["criticality"]
         if "windows" in body:
             deployment["windows"] = sorted(body["windows"])
+        PENDING_OPS.append([
+            "set_dict_key",
+            "deployments",
+            deployment_id,
+            {
+                "team_id": deployment["team_id"],
+                "criticality": deployment["criticality"],
+                "windows": list(deployment["windows"]),
+            },
+        ])
         STATE["changes"].append({
             "deployment_id": deployment_id,
             "seq": self._alloc_seq(),
@@ -3047,6 +3352,7 @@ class Handler(BaseHTTPRequestHandler):
                 exposure["exploited"] = True
                 changed = True
         if changed:
+            PENDING_OPS.append(["mark_exp_exploited", advisory_id])
             touch()
 
     def _normalize_requires(self, body: dict, ecosystem: str, package_name: str) -> list:
@@ -3114,6 +3420,7 @@ class Handler(BaseHTTPRequestHandler):
         if since < advisory["published_day"]:
             return 409, {"error": {"code": "before_publication", "message": "since before publication"}}
         advisory["exploited_day"] = since
+        PENDING_OPS.append(["patch_adv", advisory_id, {"exploited_day": since}])
         STATE.setdefault("advisory_exploit_events", []).append({
             "advisory_id": advisory_id,
             "day": body["day"],
@@ -3152,6 +3459,12 @@ class Handler(BaseHTTPRequestHandler):
                 return 422, {"error": {"code": "validation_failed", "message": "advisory severity invalid"}}
             advisory["severity"] = sev
         advisory["amended_day"] = body["day"]
+        patch = {"amended_day": body["day"]}
+        if "ranges" in body:
+            patch["ranges"] = [dict(r) for r in advisory["ranges"]]
+        if "severity" in body:
+            patch["severity"] = advisory["severity"]
+        PENDING_OPS.append(["patch_adv", advisory_id, patch])
         STATE.setdefault("advisory_amendments", []).append({
             "advisory_id": advisory_id,
             "day": body["day"],
@@ -3170,6 +3483,7 @@ class Handler(BaseHTTPRequestHandler):
         if advisory.get("withdrawn_day") is not None:
             return 409, {"error": {"code": "withdrawn", "message": "advisory is withdrawn"}}
         advisory["withdrawn_day"] = body["day"]
+        PENDING_OPS.append(["patch_adv", advisory_id, {"withdrawn_day": body["day"]}])
         STATE.setdefault("advisory_withdrawals", []).append({
             "advisory_id": advisory_id,
             "day": body["day"],
@@ -3831,9 +4145,11 @@ class Handler(BaseHTTPRequestHandler):
             response = {"token": {"role": value, "day": day}}
         else:
             STATE["teams"][value] = token
+            PENDING_OPS.append(["set_dict_key", "teams", value, token])
             record = {"day": day, "team_id": value}
             response = {"token": {"team_id": value, "day": day}}
         STATE["token_history"] = sorted(set(STATE["token_history"]) | {token})
+        PENDING_OPS.append(["add_token_history", token])
         STATE["new_tokens"].append(record)
         touch()
         return 200, response

@@ -2585,6 +2585,121 @@ def check_s4_6_floor_restart_durability(service):
          token="s3d-scan", key="s46-dur-scan-15", status=200, code=None)
 
 
+def check_s4_perf_journal_compaction(service):
+    """Verify append-only diff journal, torn-tail recovery, >1MiB compaction, and reset/import cleanup."""
+    data_dir = Path(service.data_dir)
+    snap_path = data_dir / "state.json"
+    journal_path = data_dir / "state.journal.jsonl"
+
+    check_reset(service.base, FIXTURE_A)
+    expect(snap_path.exists(), "state.json missing after reset")
+    expect(journal_path.exists() and journal_path.stat().st_size == 0,
+           f"journal not empty after reset: {journal_path.stat().st_size if journal_path.exists() else None}")
+    snap_bytes_initial = snap_path.read_bytes()
+
+    # Diverse mutations + refusal must append to journal without rewriting state.json.
+    call(service.base, "POST", "/releases",
+         {"package": "libz", "version": "1.0.0", "day": 1},
+         token="token-feed", key="j-rel-1", status=201, code=None)
+    call(service.base, "POST", "/releases",
+         {"package": "libz", "version": "1.1.0", "day": 1},
+         token="token-feed", key="j-rel-2", status=201, code=None)
+    call(service.base, "POST", "/advisories",
+         {"advisory_id": "A1", "package": "libz",
+          "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}],
+          "severity": 80, "likelihood": 500, "day": 1},
+         token="token-feed", key="j-adv-1", status=201, code=None)
+    call(service.base, "POST", "/deployments/dep-alpha-1/scans",
+         {"day": 2, "packages": [{"package": "libz", "version": "1.0.0"}]},
+         token="token-scanner", key="j-scan-1", status=200, code=None)
+    call(service.base, "POST", "/advisories/A1/exploited",
+         {"day": 3, "since": 2},
+         token="token-feed", key="j-exp-1", status=200, code=None)
+    call(service.base, "POST", "/advisories/A1/amendments",
+         {"day": 4, "severity": 95},
+         token="token-feed", key="j-amd-1", status=200, code=None)
+    call(service.base, "POST", "/deployments/dep-alpha-1/changes",
+         {"day": 4, "criticality": 5, "windows": [1, 2]},
+         token="token-ops", key="j-chg-1", status=200, code=None)
+    call(service.base, "POST", "/acceptances",
+         {"deployment_id": "dep-alpha-1", "advisory_id": "A1", "until": 10, "day": 5},
+         token="token-ops", key="j-acc-1", status=201, code=None)
+    call(service.base, "POST", "/plans",
+         {"day": 11, "slots": 1},
+         token="token-ops", key="j-plan-1", status=201, code=None)
+    call(service.base, "POST", "/tokens",
+         {"role": "feed", "token": "feed-j1", "day": 11},
+         token="token-ops", key="j-tok-1", status=200, code=None)
+    call(service.base, "POST", "/tokens",
+         {"role": "scanner", "token": "never-j", "day": 5},
+         token="token-ops", key="j-stale-1", status=409, code="stale_time")
+
+    journal_size = journal_path.stat().st_size
+    expect(0 < journal_size <= 1024 * 1024, f"unexpected journal size {journal_size}")
+    expect(snap_path.read_bytes() == snap_bytes_initial, "state.json was rewritten during journaled mutations")
+
+    export_before = http("GET", service.base + "/_test/export")[2]
+
+    # Simulate an interrupted/torn trailing write before hard-kill restart.
+    service.kill()
+    with open(journal_path, "ab") as handle:
+        handle.write(b'deadbeef {"gen":1,"seq":999,"ops":')
+    service.start()
+
+    expect(http("GET", service.base + "/_test/export")[2] == export_before,
+           "export changed after torn-tail journal recovery")
+    expect(journal_path.stat().st_size == journal_size,
+           f"corrupt trailing journal bytes not truncated: {journal_path.stat().st_size} vs {journal_size}")
+    call(service.base, "POST", "/tokens",
+         {"role": "scanner", "token": "never-j", "day": 5},
+         token="token-ops", key="j-stale-1", status=409, code="stale_time")
+    call(service.base, "POST", "/releases",
+         {"package": "libz", "version": "1.0.0", "day": 1},
+         token="feed-j1", key="j-rel-1", status=201, code=None)
+
+    # Push journal past 1 MiB to trigger automatic snapshot compaction.
+    pkgs = [{"package": f"p{i:03d}", "version": "1.0.0"} for i in range(80)]
+    for i in range(80):
+        call(service.base, "POST", "/releases",
+             {"package": f"p{i:03d}", "version": "1.0.0", "day": 11},
+             token="feed-j1", key=f"j-bulk-rel-{i}", status=201, code=None)
+    compacted = False
+    max_seen = 0
+    for s_idx in range(120):
+        prev_size = journal_path.stat().st_size
+        call(service.base, "POST", "/deployments/dep-alpha-1/scans",
+             {"day": 12 + s_idx, "packages": pkgs},
+             token="token-scanner", key=f"j-bulk-scan-{s_idx}", status=200, code=None)
+        cur_size = journal_path.stat().st_size
+        max_seen = max(max_seen, prev_size, cur_size)
+        if cur_size == 0 and prev_size > 0:
+            expect(prev_size > 900_000, f"compaction triggered too early at {prev_size} bytes")
+            compacted = True
+            break
+    expect(compacted, f"journal did not compact after exceeding 1 MiB (max_seen={max_seen})")
+    expect(snap_path.stat().st_size > len(snap_bytes_initial),
+           "compacted state.json did not grow beyond initial fixture")
+
+    # Post-compaction mutation writes to fresh journal and survives hard kill.
+    call(service.base, "POST", "/releases",
+         {"package": "libz", "version": "1.2.0", "day": 150},
+         token="feed-j1", key="j-post-compact", status=201, code=None)
+    expect(0 < journal_path.stat().st_size < 1024 * 1024,
+           f"post-compaction journal unexpected size {journal_path.stat().st_size}")
+    export_post_compact = http("GET", service.base + "/_test/export")[2]
+    service.kill()
+    service.start()
+    expect(http("GET", service.base + "/_test/export")[2] == export_post_compact,
+           "post-compaction state lost across hard kill")
+
+    # Import and reset must both reset the journal cleanly.
+    st_import, _, _ = http("POST", service.base + "/_test/import", json.loads(export_post_compact))
+    expect(st_import == 204, f"import failed: {st_import}")
+    expect(journal_path.stat().st_size == 0, "journal not cleared after /_test/import")
+    check_reset(service.base, FIXTURE_A)
+    expect(journal_path.stat().st_size == 0, "journal not cleared after /_test/reset")
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -2709,6 +2824,7 @@ def main(argv=None) -> int:
                 run("S3 as_of read paths", check_s3_as_of, service.base)
                 run("S3 stage-2 import/as_of floor", check_s3_stage2_import, service.base)
                 run("WI7 import/export", check_wi7_import_export, service.base)
+                run("S4-PERF diff journal + >1MiB compaction", check_s4_perf_journal_compaction, service)
             finally:
                 service.kill()
                 if not args.keep_data:
