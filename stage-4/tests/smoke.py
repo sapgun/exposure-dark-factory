@@ -34,6 +34,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -2700,6 +2701,200 @@ def check_s4_perf_journal_compaction(service):
     expect(journal_path.stat().st_size == 0, "journal not cleared after /_test/reset")
 
 
+def check_s4_perf_b_concurrency(base):
+    """Verify RWLock shared reads, writer non-starvation, heavy-read cap, lockless health/dashboard, and post-write visibility."""
+    check_reset(base, FIXTURE_A)
+    for p_idx in range(6):
+        call(base, "POST", "/releases",
+             {"package": f"pkg-{p_idx}", "version": "1.0.0", "day": 1},
+             token="token-feed", key=f"pb-rel1-{p_idx}", status=201, code=None)
+        call(base, "POST", "/releases",
+             {"package": f"pkg-{p_idx}", "version": "2.0.0", "day": 1},
+             token="token-feed", key=f"pb-rel2-{p_idx}", status=201, code=None)
+    for a_idx in range(10):
+        call(base, "POST", "/advisories",
+             {"advisory_id": f"PB-ADV-{a_idx:02d}", "package": f"pkg-{a_idx % 6}",
+              "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+              "severity": 60 + a_idx * 3, "likelihood": 200, "day": 2},
+             token="token-feed", key=f"pb-adv-{a_idx}", status=201, code=None)
+    pkgs = [{"package": f"pkg-{p_idx}", "version": "1.0.0"} for p_idx in range(6)]
+    for day in range(3, 13):
+        call(base, "POST", "/deployments/dep-alpha-1/scans",
+             {"day": day, "packages": pkgs},
+             token="token-scanner", key=f"pb-scan-a-{day}", status=200, code=None)
+        call(base, "POST", "/deployments/dep-beta-1/scans",
+             {"day": day, "packages": pkgs},
+             token="token-scanner", key=f"pb-scan-b-{day}", status=200, code=None)
+
+    ops_headers = {"Authorization": "Bearer token-ops"}
+
+    # 1. Concurrent pure reads return consistent, identical payloads.
+    def read_worker(idx: int):
+        kind = idx % 6
+        if kind == 0:
+            st, _hdr, raw = http("GET", base + "/advisories/PB-ADV-00", headers=ops_headers)
+        elif kind == 1:
+            st, _hdr, raw = http("GET", base + "/deployments/dep-alpha-1", headers=ops_headers)
+        elif kind == 2:
+            st, _hdr, raw = http("GET", base + "/exposures", headers=ops_headers)
+        elif kind == 3:
+            st, _hdr, raw = http("GET", base + "/exposures?as_of=6", headers=ops_headers)
+        elif kind == 4:
+            st, _hdr, raw = http("GET", base + "/summary?as_of=6&known=10", headers=ops_headers)
+        else:
+            st, _hdr, raw = http("GET", base + "/_test/export")
+        return kind, st, raw
+
+    with ThreadPoolExecutor(max_workers=18) as pool:
+        results = list(pool.map(read_worker, range(36)))
+    by_kind = {}
+    for kind, st, raw in results:
+        expect(st == 200, f"concurrent read kind={kind} -> {st}")
+        by_kind.setdefault(kind, set()).add(raw)
+    for kind, payloads in by_kind.items():
+        expect(len(payloads) == 1, f"concurrent pure read kind={kind} returned inconsistent payloads")
+
+    # 2. Writer non-starvation + post-write read visibility under sustained reader traffic.
+    stop_readers = threading.Event()
+    reader_ok = [0]
+    reader_errs = []
+    reader_lock = threading.Lock()
+
+    def sustained_reader():
+        while not stop_readers.is_set():
+            for path in ("/deployments/dep-alpha-1", "/advisories/PB-ADV-00"):
+                st, _hdr, _raw = http("GET", base + path, headers=ops_headers)
+                with reader_lock:
+                    if st == 200:
+                        reader_ok[0] += 1
+                    else:
+                        reader_errs.append((path, st))
+
+    r_threads = [threading.Thread(target=sustained_reader) for _ in range(8)]
+    for t in r_threads:
+        t.start()
+    try:
+        for step in range(5):
+            new_crit = (step % 5) + 1
+            t0 = time.perf_counter()
+            _, raw_w = call(base, "POST", "/deployments/dep-alpha-1/changes",
+                            {"day": 13, "criticality": new_crit},
+                            token="token-ops", key=f"pb-nonstarve-{step}", status=200, code=None)
+            dt = time.perf_counter() - t0
+            expect(dt < 3.0, f"writer starved under sustained readers ({dt:.2f}s)")
+            expect(json_body(raw_w)["deployment"]["criticality"] == new_crit, "writer response criticality mismatch")
+            # Subsequent read must immediately observe the confirmed write.
+            _, raw_r = call(base, "GET", "/deployments/dep-alpha-1", token="token-ops", status=200, code=None)
+            expect(json_body(raw_r)["deployment"]["criticality"] == new_crit,
+                   "post-write read did not observe committed criticality")
+    finally:
+        stop_readers.set()
+        for t in r_threads:
+            t.join(timeout=5)
+    expect(not reader_errs, f"sustained reader errors: {reader_errs[:5]}")
+    expect(reader_ok[0] > 0, "sustained readers completed zero requests")
+
+    # 3. Heavy-read burst (capped by K) must not block light reads, writers, or lockless /health + /dashboard.
+    stop_heavy = threading.Event()
+    heavy_ok = [0]
+    heavy_errs = []
+    heavy_lock = threading.Lock()
+
+    def heavy_burster(wid: int):
+        paths = ("/exposures?as_of=8", "/summary?as_of=8&known=12", "/_test/export")
+        idx = wid
+        while not stop_heavy.is_set():
+            path = paths[idx % len(paths)]
+            idx += 1
+            hdrs = None if path == "/_test/export" else ops_headers
+            st, _hdr, _raw = http("GET", base + path, headers=hdrs)
+            with heavy_lock:
+                if st == 200:
+                    heavy_ok[0] += 1
+                else:
+                    heavy_errs.append((path, st))
+
+    h_threads = [threading.Thread(target=heavy_burster, args=(w,)) for w in range(10)]
+    for t in h_threads:
+        t.start()
+    try:
+        # Lockless /health (GET + HEAD) and /dashboard must answer promptly under heavy load.
+        for _ in range(10):
+            st_h, _hdr, raw_h = http("GET", base + "/health")
+            expect(st_h == 200 and json_body(raw_h) == {"status": "ok"}, f"lockless /health failed: {st_h}")
+            st_head, _hdr, _ = http("HEAD", base + "/health")
+            expect(st_head == 200, f"lockless HEAD /health failed: {st_head}")
+            st_d, hdr_d, raw_d = http("GET", base + "/dashboard")
+            expect(st_d == 200 and hdr_d.get("Content-Type", "").startswith("text/html") and len(raw_d) > 100,
+                   f"lockless /dashboard failed: {st_d}")
+        # Light reads and a writer must succeed cleanly while heavy reads are queued.
+        for i in range(6):
+            _, raw_l = call(base, "GET", "/advisories/PB-ADV-00", token="token-ops", status=200, code=None)
+            expect(json_body(raw_l)["advisory"]["advisory_id"] == "PB-ADV-00", "light read mismatch under heavy burst")
+        call(base, "POST", "/acceptances",
+             {"deployment_id": "dep-alpha-1", "advisory_id": "PB-ADV-00", "until": 20, "day": 14},
+             token="token-ops", key="pb-acc-burst", status=201, code=None)
+        _, raw_exp = call(base, "GET", "/exposures?deployment_id=dep-alpha-1", token="token-ops", status=200, code=None)
+        matched = [e for e in json_body(raw_exp)["exposures"] if e["advisory_id"] == "PB-ADV-00"]
+        expect(len(matched) == 1 and matched[0]["accepted_until"] == 20,
+               "post-write exposures read missed acceptance committed during heavy burst")
+    finally:
+        stop_heavy.set()
+        for t in h_threads:
+            t.join(timeout=10)
+    expect(not heavy_errs, f"heavy burst errors: {heavy_errs[:5]}")
+    expect(heavy_ok[0] > 0, "heavy burst completed zero requests")
+
+
+def check_s4_perf_b_hard_kill_durability(service):
+    """Verify mixed concurrent reads + writes remain durable and byte-identical across hard kill."""
+    check_reset(service.base, FIXTURE_A)
+    call(service.base, "POST", "/releases",
+         {"package": "libq", "version": "1.0.0", "day": 1},
+         token="token-feed", key="pbhk-rel", status=201, code=None)
+    call(service.base, "POST", "/advisories",
+         {"advisory_id": "PBHK-1", "package": "libq",
+          "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+          "severity": 80, "likelihood": 300, "day": 2},
+         token="token-feed", key="pbhk-adv", status=201, code=None)
+    call(service.base, "POST", "/deployments/dep-alpha-1/scans",
+         {"day": 3, "packages": [{"package": "libq", "version": "1.0.0"}]},
+         token="token-scanner", key="pbhk-scan", status=200, code=None)
+
+    ops_headers = {"Authorization": "Bearer token-ops"}
+    errs = []
+    err_lock = threading.Lock()
+
+    def mixed_task(i: int):
+        if i % 4 == 0:
+            st, _hdr, _ = http("GET", service.base + "/exposures", headers=ops_headers)
+            ok = (st == 200)
+        elif i % 4 == 1:
+            st, _hdr, _ = http("GET", service.base + "/summary", headers=ops_headers)
+            ok = (st == 200)
+        elif i % 4 == 2:
+            st, _hdr, _ = http("GET", service.base + "/health")
+            ok = (st == 200)
+        else:
+            hdrs = dict(ops_headers, **{"Idempotency-Key": f"pbhk-chg-{i}"})
+            st, _hdr, _ = http("POST", service.base + "/deployments/dep-alpha-1/changes",
+                               body={"day": 4, "criticality": (i % 5) + 1}, headers=hdrs)
+            ok = (st == 200)
+        if not ok:
+            with err_lock:
+                errs.append((i, st))
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(mixed_task, range(32)))
+    expect(not errs, f"mixed concurrent read/write errors: {errs[:5]}")
+
+    export_before = http("GET", service.base + "/_test/export")[2]
+    service.kill()
+    service.start()
+    export_after = http("GET", service.base + "/_test/export")[2]
+    expect(export_after == export_before, "export not byte-identical after concurrent workload + hard kill")
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -2785,6 +2980,7 @@ def main(argv=None) -> int:
             run("S3 as_of read paths", check_s3_as_of, base)
             run("S3 stage-2 import/as_of floor", check_s3_stage2_import, base)
             run("WI7 import/export", check_wi7_import_export, base)
+            run("S4-PERF-B RWLock + heavy-read cap + lockless concurrency", check_s4_perf_b_concurrency, base)
         else:
             data_dir = tempfile.mkdtemp(prefix="exposure-smoke-")
             service = LocalService(data_dir)
@@ -2825,6 +3021,8 @@ def main(argv=None) -> int:
                 run("S3 stage-2 import/as_of floor", check_s3_stage2_import, service.base)
                 run("WI7 import/export", check_wi7_import_export, service.base)
                 run("S4-PERF diff journal + >1MiB compaction", check_s4_perf_journal_compaction, service)
+                run("S4-PERF-B RWLock + heavy-read cap + lockless concurrency", check_s4_perf_b_concurrency, service.base)
+                run("S4-PERF-B concurrent write + hard-kill durability", check_s4_perf_b_hard_kill_durability, service)
             finally:
                 service.kill()
                 if not args.keep_data:

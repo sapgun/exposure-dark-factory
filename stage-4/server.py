@@ -76,7 +76,89 @@ STATE_FILE = os.path.join(DATA_DIR, "state.json")
 JOURNAL_FILE = os.path.join(DATA_DIR, "state.journal.jsonl")
 JOURNAL_COMPACT_BYTES = 1024 * 1024  # 1 MiB
 
-LOCK = threading.RLock()
+class _ReadLockGuard:
+    __slots__ = ("_lock",)
+
+    def __init__(self, lock: "WriterPreferringRWLock") -> None:
+        self._lock = lock
+
+    def __enter__(self):
+        self._lock.acquire_read()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._lock.release_read()
+        return False
+
+
+class _WriteLockGuard:
+    __slots__ = ("_lock",)
+
+    def __init__(self, lock: "WriterPreferringRWLock") -> None:
+        self._lock = lock
+
+    def __enter__(self):
+        self._lock.acquire_write()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._lock.release_write()
+        return False
+
+
+class WriterPreferringRWLock:
+    """Non-reentrant writer-preferring RWLock preventing writer starvation."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._active_readers = 0
+        self._active_writer = False
+        self._waiting_writers = 0
+        self._read_guard = _ReadLockGuard(self)
+        self._write_guard = _WriteLockGuard(self)
+
+    def acquire_read(self) -> None:
+        with self._cond:
+            while self._active_writer or self._waiting_writers > 0:
+                self._cond.wait()
+            self._active_readers += 1
+
+    def release_read(self) -> None:
+        with self._cond:
+            if self._active_readers <= 0:
+                raise RuntimeError("release_read without active reader")
+            self._active_readers -= 1
+            if self._active_readers == 0:
+                self._cond.notify_all()
+
+    def acquire_write(self) -> None:
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._active_writer or self._active_readers > 0:
+                    self._cond.wait()
+                self._active_writer = True
+            finally:
+                self._waiting_writers -= 1
+
+    def release_write(self) -> None:
+        with self._cond:
+            if not self._active_writer:
+                raise RuntimeError("release_write without active writer")
+            self._active_writer = False
+            self._cond.notify_all()
+
+    def read_lock(self) -> _ReadLockGuard:
+        return self._read_guard
+
+    def write_lock(self) -> _WriteLockGuard:
+        return self._write_guard
+
+
+HEAVY_READ_LIMIT = 1
+HEAVY_READ_SEM = threading.BoundedSemaphore(HEAVY_READ_LIMIT)
+RWLOCK = WriterPreferringRWLock()
+_HEALTH_BODY = json.dumps({"status": "ok"}, sort_keys=True).encode("utf-8")
 STATE: dict = {}
 DIRTY = False
 FULL_SNAPSHOT_NEEDED = False
@@ -1245,6 +1327,9 @@ ROLE_TABLE = {
 }
 
 NO_AUTH_ROUTES = {"health", "reset", "export", "import", "dashboard"}
+LOCKLESS_ROUTES = {"health", "dashboard"}
+HEAVY_READ_ROUTES = {"exposures", "summary", "export"}
+READ_ROUTES = {"advisory", "deployment"} | HEAVY_READ_ROUTES
 
 
 def match_route(segments):
@@ -1798,14 +1883,17 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- responses ---------------------------------------------------------
 
-    def send_json(self, status: int, payload=None) -> None:
-        body = b"" if payload is None else json.dumps(payload, sort_keys=True).encode("utf-8")
+    def send_json_bytes(self, status: int, body: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
             self.wfile.write(body)
+
+    def send_json(self, status: int, payload=None) -> None:
+        body = b"" if payload is None else json.dumps(payload, sort_keys=True).encode("utf-8")
+        self.send_json_bytes(status, body)
 
     def send_html(self, status: int, html: str) -> None:
         body = html.encode("utf-8")
@@ -1868,9 +1956,28 @@ class Handler(BaseHTTPRequestHandler):
             if method not in methods:
                 self.fail(405, "method_not_allowed", "method not allowed for this path")
                 return
-            # Resolve auth and path ownership against the same state as the write.
+            # Lockless paths: neither read nor mutate STATE or auth tables.
+            if route == "health":
+                self.send_json_bytes(200, _HEALTH_BODY)
+                return
+            if route == "dashboard":
+                self.send_html(200, DASHBOARD_HTML)
+                return
+            # Resolve auth and path ownership against the same state snapshot as the handler.
             # Otherwise a token rotation/reset can race an already-authorized call.
-            with LOCK:
+            if route in READ_ROUTES:
+                if route in HEAVY_READ_ROUTES:
+                    with HEAVY_READ_SEM:
+                        with RWLOCK.read_lock():
+                            status, payload = self.authorized_business(route, ids, raw)
+                            body = b"" if payload is None else json.dumps(payload, sort_keys=True).encode("utf-8")
+                else:
+                    with RWLOCK.read_lock():
+                        status, payload = self.authorized_business(route, ids, raw)
+                        body = b"" if payload is None else json.dumps(payload, sort_keys=True).encode("utf-8")
+                self.send_json_bytes(status, body)
+                return
+            with RWLOCK.write_lock():
                 snap = _capture_pre_mutation_state()
                 try:
                     status, payload = self.authorized_business(route, ids, raw)
@@ -1886,17 +1993,8 @@ class Handler(BaseHTTPRequestHandler):
                     TOUCHED_IDEM.clear()
                     FULL_SNAPSHOT_NEEDED = False
                     DIRTY = False
-                # Export includes mutable collections: detach before releasing LOCK.
-                if isinstance(payload, str):
-                    html = payload
-                    payload = None
-                else:
-                    html = None
-                    payload = json.loads(json.dumps(payload))
-            if html is not None:
-                self.send_html(status, html)
-            else:
-                self.send_json(status, payload)
+                body = b"" if payload is None else json.dumps(payload, sort_keys=True).encode("utf-8")
+            self.send_json_bytes(status, body)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:  # noqa: BLE001 - never kill the server thread
@@ -1971,10 +2069,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.validation_error(str(exc))
         state = state_from_fixture(fixture)
         global STATE, FULL_SNAPSHOT_NEEDED
-        with LOCK:
-            STATE = state
-            FULL_SNAPSHOT_NEEDED = True
-            touch()
+        STATE = state
+        FULL_SNAPSHOT_NEEDED = True
+        touch()
         return 204, None
 
     def _validate_import_plan(self, plan, seen_days: set) -> None:
@@ -2661,10 +2758,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValidationError as exc:
             return self.validation_error(str(exc))
         global STATE, FULL_SNAPSHOT_NEEDED
-        with LOCK:
-            STATE = state
-            FULL_SNAPSHOT_NEEDED = True
-            touch()
+        STATE = state
+        FULL_SNAPSHOT_NEEDED = True
+        touch()
         return 204, None
 
     def handle_mutation(self, route: str, ids: list, raw: bytes, caller: str) -> tuple:
@@ -4212,7 +4308,7 @@ class Server(ThreadingHTTPServer):
 def main() -> None:
     global STATE
     os.makedirs(DATA_DIR, exist_ok=True)
-    with LOCK:
+    with RWLOCK.write_lock():
         STATE = load_state()
     port = int(os.environ.get("PORT", "8080"))
     server = Server(("0.0.0.0", port), Handler)
