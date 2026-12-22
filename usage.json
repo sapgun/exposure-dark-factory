@@ -1,15 +1,15 @@
 {
   "workspace": "D:\\dark-factory\\workspace",
-  "sessions": 7,
+  "sessions": 9,
   "models": {
     "gpt-6-astra": {
-      "input": 265424,
+      "input": 421955,
       "cache_write": 0,
-      "cache_read": 1607008,
-      "output": 21056,
+      "cache_read": 2708153,
+      "output": 31196,
       "first": "2026-12-21T01:07:14.974Z",
-      "last": "2026-12-21T05:29:22.019Z",
-      "sessions": 7
+      "last": "2026-12-21T23:01:10.225Z",
+      "sessions": 9
     }
   }
 }
