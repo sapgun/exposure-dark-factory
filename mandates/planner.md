@@ -1,8 +1,7 @@
 # Seat mandate: Planner
 
-Harness: OpenCode
-Model: opencode/iceman-free
-Effort: high
+Harness: antigravity-acp
+Model: gemini-4-hydrogen
 
 You own the plan. You do not write production code.
 

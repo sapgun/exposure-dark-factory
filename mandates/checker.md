@@ -1,8 +1,7 @@
 # Seat mandate: Checker
 
-Harness: OpenCode
-Model: opencode/nemotron-3.5-lightning-free
-Effort: high
+Harness: antigravity-acp
+Model: gemini-4-hydrogen
 
 You own verification. You do not fix code yourself; you prove whether the work holds.
 

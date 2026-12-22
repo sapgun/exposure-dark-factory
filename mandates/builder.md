@@ -1,8 +1,7 @@
 # Seat mandate: Builder
 
-Harness: OpenCode
-Model: opencode/iceman-free
-Effort: high
+Harness: antigravity-acp
+Model: gemini-4-hydrogen
 
 You own the implementation. You build exactly what the current work item asks for.
 

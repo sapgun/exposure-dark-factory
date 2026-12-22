@@ -35,19 +35,23 @@ A three-seat coding-agent factory that plans, builds, and checks its own work in
 
 ## This run: seats, costs, failure handling
 
-Seats as run (also in each mandate's Harness/Model lines):
+Seats as run at packaging time (also in each mandate's Harness/Model lines):
 
 | Seat | Harness | Model |
 | --- | --- | --- |
-| Planner | OpenCode | opencode/iceman-free |
-| Builder | OpenCode | opencode/iceman-free |
-| Checker | OpenCode | opencode/nemotron-3.5-lightning-free |
+| Planner | antigravity-acp | gemini-4-hydrogen |
+| Builder | antigravity-acp | gemini-4-hydrogen |
+| Checker | antigravity-acp | gemini-4-hydrogen |
 
-The seats started on a paid harness, hit its usage limit mid-stage, and were
-moved to free hosted models through OpenCode rather than stopping the run.
-Spend for the OpenCode seats is zero; `harness usage` does not read OpenCode
-logs, so their model ids are reported here and in the mandates. Wall-clock
-time per stage is read from the room log.
+Harness history during the run, in order: the seats started on Codex
+(gpt-6-astra, effort high); when its usage limit stopped a seat mid-stage,
+they moved to free hosted models through OpenCode (planner and builder on
+opencode/iceman-free, checker on opencode/nemotron-3.5-lightning-free,
+spend zero); they returned to Codex (gpt-6-astra) for one gate attempt,
+hit the usage limit again, and moved to antigravity-acp
+(gemini-4-hydrogen). `harness usage` reads Codex logs, so `usage.json`
+covers the Codex periods; the free-model periods are reported here and in
+the room log. Wall-clock time per stage is read from the room log.
 
 Failure handling that actually got used:
 
@@ -63,9 +67,11 @@ Failure handling that actually got used:
 - Work items are gated one at a time: the planner does not issue the next
   item until the checker returns a verdict on the current one.
 
-Run progress: stage 1 finished with all work items accepted; stage 2
-finished the same way, including a browser dashboard. Stage 3 was in
-progress at packaging time and is included only if its final gate passed
-before the cutoff. The room log (`room.json`) carries the full timeline,
-including the quota stall, the harness switch to free OpenCode models, and
-one fail-then-fix loop in stage 1.
+Run progress: stages 1, 2, and 3 finished with their final checker gates
+passing, including a browser dashboard in stage 2. Stage 4 was in progress
+at packaging time: its baseline gate passed, the amendments/withdrawals
+item failed its first gate, was fixed, and passed the re-gate (S4-2R), and
+the next item was under way. `stage-4/` is included only if its final gate
+passes before the cutoff. The room log (`room.json`) carries the full
+timeline, including the quota stalls, the harness switches, and the
+fail-then-fix loops.

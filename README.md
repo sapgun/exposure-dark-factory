@@ -22,5 +22,10 @@ Only completed stage folders are included.
 - `stage-1/` complete: WI-1..WI-8 accepted, fresh Docker gate PASS.
 - `stage-2/` complete: S2-1..S2-6 accepted, final clean offline-container
   gate PASS (21 checks / 1,954 assertions, hard-kill/restart durability).
-- Later stages are added only if their final checker gate passes before the
-  submission cutoff; an in-progress stage folder is never included.
+- `stage-3/` complete: final checker gate PASS (releases that require other
+  packages, historical as-of queries).
+- Stage 4 is in progress at packaging time: its baseline gate and the
+  amendments/withdrawals item (S4-2R) passed fresh Docker gates, and the
+  next item is under way. `stage-4/` is added only if its final checker
+  gate passes before the submission cutoff; an in-progress stage folder is
+  never included.
